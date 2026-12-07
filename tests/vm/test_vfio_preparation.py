@@ -1,4 +1,5 @@
 import importlib.util
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -84,6 +85,200 @@ class VfioPreparationTests(unittest.TestCase):
 
         self.assertEqual(order, ["initramfs", "qemu", "bind"])
         self.run.assert_not_called()
+
+
+    def test_prepare_only_never_binds_gpu(self):
+        sys.argv.append("--prepare-only")
+
+        with patch("builtins.print"):
+            self.assertEqual(runner.main(), 0)
+
+        self.build.assert_called_once()
+        self.qemu.assert_called_once()
+        self.bind.assert_not_called()
+        self.run.assert_not_called()
+
+
+class KernelStagingTests(unittest.TestCase):
+    def test_replaces_stale_kernel_image(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            modules = root / "modules"
+            source = modules / "test-kernel" / "vmlinuz"
+            source.parent.mkdir(parents=True)
+            source.write_bytes(b"current kernel")
+
+            destination = root / "guest" / "vmlinuz"
+            destination.parent.mkdir()
+            destination.write_bytes(b"old kernel")
+
+            runner.stage_guest_kernel(
+                "test-kernel",
+                destination,
+                modules_root=modules,
+                boot_root=root / "boot",
+            )
+
+            self.assertEqual(
+                destination.read_bytes(),
+                b"current kernel",
+            )
+
+
+
+
+class StockModuleChainTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.kbase = self.root / "test-kernel"
+        self.kbase.mkdir()
+
+        self.dep = self.kbase / "crypto.ko.zst"
+        self.nvidia = self.kbase / "nvidia.ko.zst"
+        self.uvm = self.kbase / "nvidia-uvm.ko.zst"
+
+        for path in (self.dep, self.nvidia, self.uvm):
+            path.touch()
+
+    def resolve(self, output):
+        with patch.object(runner.subprocess, "run") as run:
+            run.return_value.stdout = output
+            return runner.resolve_stock_module_chain(
+                "test-kernel",
+                modules_root=self.root,
+            )
+
+    def test_dependency_order_and_deduplication(self):
+        result = self.resolve(
+            f"builtin ecdh_generic\n"
+            f"insmod {self.dep}\n"
+            f"insmod {self.dep}\n"
+            f"insmod {self.nvidia} NVreg_Test=1\n"
+            f"insmod {self.uvm}\n"
+        )
+        self.assertEqual(
+            result,
+            [self.dep, self.nvidia, self.uvm],
+        )
+
+    def test_rejects_missing_uvm(self):
+        with self.assertRaisesRegex(
+            RuntimeError, "Incomplete NVIDIA"
+        ):
+            self.resolve(f"insmod {self.nvidia}\n")
+
+    def test_rejects_external_module(self):
+        with self.assertRaisesRegex(
+            RuntimeError, "outside kernel tree"
+        ):
+            self.resolve("insmod /tmp/external.ko\n")
+
+    def test_rejects_install_command(self):
+        with self.assertRaisesRegex(
+            RuntimeError, "Unexpected modprobe entry"
+        ):
+            self.resolve("install /bin/false\n")
+
+
+
+
+class StockDependencyTests(unittest.TestCase):
+    def test_transitive_hard_dependencies(self):
+        modules = [
+            Path("/fake/helper.ko"),
+            Path("/fake/crypto.ko"),
+            Path("/fake/optional.ko"),
+            Path("/fake/nvidia.ko"),
+            Path("/fake/nvidia-uvm.ko"),
+        ]
+
+        dependencies = {
+            "nvidia-uvm.ko": "nvidia",
+            "nvidia.ko": "crypto",
+            "crypto.ko": "helper",
+            "helper.ko": "builtin_dep",
+        }
+
+        def fake_modinfo(args, **kwargs):
+            return subprocess.CompletedProcess(
+                args, 0,
+                stdout=dependencies[Path(args[-1]).name],
+            )
+
+        with patch.object(
+            runner.subprocess, "run",
+            side_effect=fake_modinfo,
+        ):
+            required = runner.required_stock_modules(
+                modules,
+                {"kernel/builtin_dep.ko"},
+            )
+
+        self.assertEqual(
+            required,
+            {"nvidia", "nvidia_uvm", "crypto", "helper"},
+        )
+
+    def test_missing_hard_dependency(self):
+        modules = [
+            Path("/fake/nvidia.ko"),
+            Path("/fake/nvidia-uvm.ko"),
+        ]
+
+        with patch.object(runner.subprocess, "run") as run:
+            run.return_value.stdout = "missing_module"
+
+            with self.assertRaisesRegex(
+                RuntimeError, "Missing required stock module"
+            ):
+                runner.required_stock_modules(modules, set())
+
+
+class StockLoadTests(unittest.TestCase):
+    def simulate_failure(self, failing):
+        commands = runner.stock_load_commands(
+            ["padlock-aes.ko", "nvidia.ko", "nvidia-uvm.ko"],
+            {"nvidia", "nvidia_uvm"},
+            "",
+        )
+
+        script = f"""
+insmod() {{
+    if [ "$1" = "/kmods/{failing}" ]; then
+        return 1
+    fi
+    return 0
+}}
+{commands} && echo DRIVER_LOADED
+"""
+
+        return subprocess.run(
+            ["sh", "-c", script],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+
+    def test_optional_module_failure(self):
+        result = self.simulate_failure("padlock-aes.ko")
+        self.assertEqual(result.returncode, 0)
+        self.assertIn(
+            "NV_RS_VFIO_SOFTDEP_WARN", result.stdout
+        )
+        self.assertIn("DRIVER_LOADED", result.stdout)
+
+    def test_required_nvidia_failure(self):
+        result = self.simulate_failure("nvidia.ko")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("DRIVER_LOADED", result.stdout)
+
+    def test_required_uvm_failure(self):
+        result = self.simulate_failure("nvidia-uvm.ko")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("DRIVER_LOADED", result.stdout)
+
 
 
 if __name__ == "__main__":

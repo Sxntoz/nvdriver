@@ -363,3 +363,35 @@ When opening a **GPU Bring-Up Report** issue on GitHub, please include:
 3. Implement the clean-room Rust algorithm in `#![no_std]`, add unit tests covering every architecture branch and error code, and verify `tools/validate_all.sh` + `make modules` before re-testing on hardware.
 
 See [docs/PARITY_AND_UNLOCKS.md](PARITY_AND_UNLOCKS.md) and [docs/REPLAY_TESTING.md](REPLAY_TESTING.md) for current architecture parity status and offline replay testing details.
+
+### Preparing VFIO guests on Arch Linux
+
+The VFIO runner supports staging installed NVIDIA kernel
+modules, including compressed modules and their dependencies.
+
+To prepare a stock-driver guest without binding PCI devices
+or launching QEMU:
+
+```sh
+python3 tools/vm/run_vfio_guest.py \
+    --bdf 0000:01:00.0 \
+    --driver stock \
+    --stock-source installed \
+    --prepare-only
+```
+
+The installed source mode:
+
+- Resolves NVIDIA module dependencies through modprobe.
+- Supports uncompressed, Zstandard, XZ and gzip modules.
+- Stages modules inside the guest initramfs.
+- Aborts on required module loading failures.
+- Reports optional dependency loading failures.
+- Preserves the legacy stock-driver source as the default.
+
+The runner stages a fresh kernel image for each preparation
+instead of reusing a potentially stale shared image.
+
+Successful preparation does not establish hardware compatibility
+or driver parity. Complete the required validation and hardware
+safety checks before running physical GPU experiments.

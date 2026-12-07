@@ -228,3 +228,4 @@ test-vm-adapters:
 	cd $(ROOT) && python3 tools/vm/run_guest.py
 	cd $(ROOT) && python3 tools/vm/run_guest.py --iommu
 	cd $(ROOT) && python3 tests/vm/test_result_gate.py
+	cd $(ROOT) && python3 tests/vm/test_vfio_preparation.py

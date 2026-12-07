@@ -487,8 +487,187 @@ def evaluate_clean_unload(driver: str, serial_log: str) -> bool:
         return "4752001a 00000000" in serial_log
     return True
 
+def resolve_stock_module_chain(
+    kver: str,
+    *,
+    modules_root: Path = Path("/lib/modules"),
+) -> List[Path]:
+    """Resolve installed NVIDIA modules in dependency order."""
+    kbase = modules_root / kver
 
-def build_initramfs(guest_cmd: str, extra_modparams: str, driver: str, out_dir: Path, initramfs_path: Path, mount_block: str = "", stage_virtio: bool = False) -> None:
+    result = subprocess.run(
+        [
+            "modprobe",
+            "--show-depends",
+            "--set-version", kver,
+            "nvidia_uvm",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+        env={**os.environ, "LC_ALL": "C"},
+    )
+
+    modules = []
+    seen = set()
+
+    for line in result.stdout.splitlines():
+        fields = shlex.split(line)
+
+        if not fields or fields[0] == "builtin":
+            continue
+
+        if fields[0] != "insmod" or len(fields) < 2:
+            raise RuntimeError(
+                f"Unexpected modprobe entry: {line}"
+            )
+
+        path = Path(fields[1]).resolve()
+
+        if not path.is_relative_to(kbase.resolve()):
+            raise RuntimeError(
+                f"Module outside kernel tree: {path}"
+            )
+
+        if not path.is_file():
+            raise FileNotFoundError(path)
+
+        if path not in seen:
+            seen.add(path)
+            modules.append(path)
+
+    names = {
+        path.name.split(".ko", 1)[0].replace("-", "_")
+        for path in modules
+    }
+
+    if not {"nvidia", "nvidia_uvm"} <= names:
+        raise RuntimeError("Incomplete NVIDIA module chain")
+
+    return modules
+
+
+
+def stock_module_name(path: Path) -> str:
+    return path.name.split(".ko", 1)[0].replace("-", "_")
+
+
+def required_stock_modules(
+    modules: List[Path],
+    builtin_lines: set[str],
+) -> set[str]:
+    """Resolve hard dependencies of the NVIDIA driver and UVM."""
+    available = {
+        stock_module_name(path): path for path in modules
+    }
+    builtins = {
+        stock_module_name(Path(line)) for line in builtin_lines
+    }
+
+    required = set()
+    pending = ["nvidia", "nvidia_uvm"]
+
+    while pending:
+        name = pending.pop()
+
+        if name in required or name in builtins:
+            continue
+
+        if name not in available:
+            raise RuntimeError(
+                f"Missing required stock module: {name}"
+            )
+
+        required.add(name)
+
+        result = subprocess.run(
+            ["modinfo", "-F", "depends", str(available[name])],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=30,
+        )
+
+        pending.extend(
+            dep.strip().replace("-", "_")
+            for dep in result.stdout.strip().split(",")
+            if dep.strip()
+        )
+
+    return required
+
+
+def stock_load_commands(
+    modules: List[str],
+    required: set[str],
+    extra_modparams: str,
+) -> str:
+    """Load hard dependencies strictly and report softdep failures."""
+    commands = []
+
+    for name in modules:
+        normalized = stock_module_name(Path(name))
+        command = f"insmod /kmods/{name}"
+
+        if normalized == "nvidia" and extra_modparams:
+            command += f" {extra_modparams}"
+
+        if normalized not in required:
+            command = (
+                "{ " + command
+                + f' || echo "NV_RS_VFIO_SOFTDEP_WARN {name}";'
+                + " }"
+            )
+
+        commands.append(command)
+
+    return " && ".join(commands)
+
+
+def stage_guest_kernel(
+    kver: str,
+    destination: Path,
+    *,
+    modules_root: Path = Path("/lib/modules"),
+    boot_root: Path = Path("/boot"),
+) -> None:
+    """Stage the running kernel image without reusing a stale cache."""
+    source = modules_root / kver / "vmlinuz"
+    legacy = boot_root / f"vmlinuz-{kver}"
+    destination.parent.mkdir(parents=True, exist_ok=True)
+
+    tmp = tempfile.NamedTemporaryFile(
+        dir=destination.parent,
+        prefix=".vmlinuz-",
+        delete=False,
+    )
+    tmp_path = Path(tmp.name)
+
+    try:
+        with tmp as out:
+            try:
+                with source.open("rb") as src:
+                    shutil.copyfileobj(src, out)
+            except (FileNotFoundError, PermissionError):
+                out.seek(0)
+                out.truncate()
+                subprocess.run(
+                    ["sudo", "-n", "cat", str(legacy)],
+                    stdout=out,
+                    check=True,
+                    timeout=60,
+                )
+
+            if out.tell() == 0:
+                raise RuntimeError("Empty guest kernel image")
+
+        tmp_path.replace(destination)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
+def build_initramfs(guest_cmd: str, extra_modparams: str, driver: str, out_dir: Path, initramfs_path: Path, mount_block: str = "", stage_virtio: bool = False, *, stock_source: str = "legacy") -> None:
     fs = out_dir / "root"
     if fs.exists():
         shutil.rmtree(fs)
@@ -518,7 +697,33 @@ def build_initramfs(guest_cmd: str, extra_modparams: str, driver: str, out_dir: 
         ko_name = f"{mod_name}.ko"
         stage_host_kmod(kind, src, fs / "kmods" / ko_name)
         staged_kmods.append(ko_name)
-    if driver == "stock":
+    staged_stock = []
+    if driver == "stock" and stock_source == "installed":
+        seen_names = set()
+        stock_modules = resolve_stock_module_chain(kver)
+        required_stock = required_stock_modules(
+            stock_modules, builtin_lines
+        )
+        for src in stock_modules:
+            if not re.fullmatch(
+                r"[A-Za-z0-9_-]+\.ko(?:\.(?:zst|xz|gz))?",
+                src.name,
+            ):
+                raise RuntimeError(f"Invalid module name: {src}")
+
+            name = src.name.split(".ko", 1)[0] + ".ko"
+            normalized = name.replace("-", "_")
+
+            if normalized in seen_names:
+                raise RuntimeError(f"Duplicate module: {name}")
+
+            seen_names.add(normalized)
+            kind = "raw" if src.suffix == ".ko" else src.suffix[1:]
+
+            stage_host_kmod(kind, src, fs / "kmods" / name)
+            staged_stock.append(name)
+
+    elif driver == "stock":
         for mod_name, rel in STOCK_KMODS:
             kind, src = resolve_host_kmod_kind(kbase, rel, builtin_lines)
             if kind not in ("builtin", "missing") and src is not None:
@@ -533,20 +738,23 @@ def build_initramfs(guest_cmd: str, extra_modparams: str, driver: str, out_dir: 
             if kind not in ("builtin", "missing") and src is not None:
                 stage_host_kmod(kind, src, fs / "kmods" / f"{mod_name}.ko")
 
-    if not VMLINUZ.exists():
-        VMLINUZ.parent.mkdir(parents=True, exist_ok=True)
-        sh(f"sudo -n cat /boot/vmlinuz-{kver} > {VMLINUZ}")
+    stage_guest_kernel(kver, out_dir / "vmlinuz")
 
     kmod_insmod_lines = "\n".join(f"insmod /kmods/{name}" for name in staged_kmods)
 
     if driver == "stock":
-        load_block = f"""
-STOCK_DIR="/usr/lib/modules/{kver}/updates/dkms"
+        if stock_source == "installed":
+            stock_load = stock_load_commands(
+                staged_stock, required_stock, extra_modparams
+            )
+        else:
+            stock_load = f"""STOCK_DIR="/usr/lib/modules/{kver}/updates/dkms"
 [ -f "$STOCK_DIR/nvidia.ko" ] || STOCK_DIR="/repo/target/stock-580-kmods"
 {stock_drm_preload_line(kver)}
-insmod "$STOCK_DIR/nvidia.ko" {extra_modparams} && \\
-insmod "$STOCK_DIR/nvidia-uvm.ko" && \\
-echo "NV_RS_VFIO_INSMOD_OK $GPU_BDFS stock" || {{ echo "NV_RS_VFIO_INSMOD_FAIL $GPU_BDFS stock"; dmesg | tail -n 40; poweroff -f; }}
+insmod "$STOCK_DIR/nvidia.ko" {extra_modparams} && insmod "$STOCK_DIR/nvidia-uvm.ko" """
+
+        load_block = f"""
+{stock_load} && echo "NV_RS_VFIO_INSMOD_OK $GPU_BDFS stock" || {{ echo "NV_RS_VFIO_INSMOD_FAIL $GPU_BDFS stock"; dmesg | tail -n 40; poweroff -f; }}
 mknod -m 666 /dev/nvidiactl c 195 255 2>/dev/null || true
 i=0
 while [ "$i" -lt "$GPU_COUNT" ]; do
@@ -933,6 +1141,17 @@ def main() -> int:
         help="Host PCI BDF to pass through (may be repeated; default: 0000:b3:00.0)",
     )
     ap.add_argument("--driver", choices=("rust", "stock"), default="rust", help="Driver to load inside the VM")
+    ap.add_argument(
+        "--stock-source",
+        choices=("legacy", "installed"),
+        default="legacy",
+        help="Use legacy stock paths or installed NVIDIA module dependencies",
+    )
+    ap.add_argument(
+        "--prepare-only",
+        action="store_true",
+        help="Prepare guest without binding PCI devices or launching QEMU",
+    )
     ap.add_argument("--timeout", type=int, default=90, help="QEMU wall-clock timeout in seconds")
     ap.add_argument(
         "--home-mount",
@@ -997,7 +1216,11 @@ def main() -> int:
         block_index += 1
     mount_block = "\n".join(mount_lines)
 
-    build_initramfs(args.cmd, args.modparams, args.driver, out_dir, initramfs_path, mount_block, bool(args.extra_blk))
+    build_initramfs(
+        args.cmd, args.modparams, args.driver,
+        out_dir, initramfs_path, mount_block,
+        bool(args.extra_blk), stock_source=args.stock_source,
+    )
 
     hole64_gb = max(64, 64 * len(bdfs))
     ram_mb = int(os.environ.get("NV_RS_VM_RAM_MB") or max(4096, 2048 * len(bdfs)))
@@ -1007,11 +1230,20 @@ def main() -> int:
         hole64_gb=hole64_gb,
         root=ROOT,
         extra_args=extra_args,
-        vmlinuz=VMLINUZ,
+        vmlinuz=out_dir / "vmlinuz",
         initramfs=initramfs_path,
         rombar_off=args.rombar_off,
         romfile=args.romfile,
     )
+
+    if args.prepare_only:
+        print(json.dumps({
+            "prepared": True,
+            "initramfs": str(initramfs_path),
+            "driver": args.driver,
+            "stock_source": args.stock_source,
+        }, indent=2))
+        return 0
 
     for bdf in bdfs:
         ensure_vfio_bound(bdf, force_unbind=args.force_unbind)
