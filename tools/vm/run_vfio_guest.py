@@ -1329,6 +1329,16 @@ def main() -> int:
             return 0
 
         for bdf in bdfs:
+            taint = int(
+                Path("/proc/sys/kernel/tainted").read_text().strip()
+            )
+            if taint & 128:
+                print(
+                    f"ABORT: host kernel has oops taint bit set "
+                    f"({taint}) before binding {bdf}"
+                )
+                return 1
+
             ensure_vfio_bound(bdf, force_unbind=args.force_unbind)
 
         t0 = time.monotonic()

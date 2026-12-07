@@ -410,7 +410,9 @@ Failed preparations and normally completed QEMU runs
 automatically remove their private staging directories.
 Successful prepare-only runs retain their exported artifacts.
 Runs with uncertain QEMU termination retain their artifacts
-for safety. Serial logs and result reports remain available.
+for safety. Serial logs and result reports are written only
+when execution reaches the reporting step. An interrupted run
+may leave an older report for the same BDF and driver in place.
 
 Only remove retained directories when all VFIO runners and
 their QEMU guests have stopped, and no new runner can start

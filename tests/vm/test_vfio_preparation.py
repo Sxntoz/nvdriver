@@ -218,6 +218,49 @@ class VfioPreparationTests(unittest.TestCase):
         self.assertTrue(directory.is_dir())
 
 
+
+    def test_initial_oops_taint_prevents_preparation(self):
+        with patch.object(
+            Path, "read_text", return_value="128"
+        ):
+            with patch("builtins.print"):
+                self.assertEqual(runner.main(), 1)
+
+        self.build.assert_not_called()
+        self.bind.assert_not_called()
+        self.run.assert_not_called()
+
+    def test_oops_taint_after_preparation_prevents_binding(self):
+        with patch.object(
+            Path, "read_text", side_effect=["0", "128"]
+        ):
+            with patch("builtins.print"):
+                self.assertEqual(runner.main(), 1)
+
+        self.build.assert_called_once()
+        self.qemu.assert_called_once()
+        self.bind.assert_not_called()
+        self.run.assert_not_called()
+
+        directory = self.build.call_args.args[3]
+        self.assertFalse(directory.exists())
+
+    def test_oops_taint_stops_subsequent_binding(self):
+        sys.argv.extend(["--bdf", "0000:02:00.0"])
+
+        with patch.object(
+            Path, "read_text", side_effect=["0", "0", "128"]
+        ):
+            with patch("builtins.print"):
+                self.assertEqual(runner.main(), 1)
+
+        self.bind.assert_called_once_with(
+            "0000:01:00.0", force_unbind=False
+        )
+        self.run.assert_not_called()
+
+
+
 class KernelStagingTests(unittest.TestCase):
 
     def test_readable_boot_fallback_without_sudo(self):
