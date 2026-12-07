@@ -140,6 +140,84 @@ class VfioPreparationTests(unittest.TestCase):
         self.run.assert_not_called()
 
 
+
+    def test_failed_preparation_removes_artifacts(self):
+        self.build.side_effect = RuntimeError("failure")
+
+        with self.assertRaisesRegex(RuntimeError, "failure"):
+            runner.main()
+
+        directory = self.build.call_args.args[3]
+        self.assertFalse(directory.exists())
+        self.bind.assert_not_called()
+
+    def test_prepare_only_retains_artifacts(self):
+        sys.argv.append("--prepare-only")
+
+        with patch("builtins.print"):
+            self.assertEqual(runner.main(), 0)
+
+        directory = self.build.call_args.args[3]
+        self.assertTrue(directory.is_dir())
+        self.bind.assert_not_called()
+
+    def test_completed_guest_removes_artifacts(self):
+        root = runner.OUT
+        (root / "reports").mkdir()
+
+        self.run.return_value = subprocess.CompletedProcess(
+            [],
+            0,
+            stdout=(
+                "NV_RS_VFIO_RUN_END rc=0\n"
+                "NV_RS_VFIO_RMMOD_OK\n"
+            ),
+            stderr="",
+        )
+
+        with patch.object(runner, "ROOT", root):
+            with patch("builtins.print"):
+                self.assertEqual(runner.main(), 0)
+
+        directory = self.build.call_args.args[3]
+        self.assertFalse(directory.exists())
+
+        self.assertEqual(
+            len(list((root / "reports").glob("*.json"))),
+            1,
+        )
+
+    def test_unsuccessful_guest_removes_artifacts(self):
+        root = runner.OUT
+        (root / "reports").mkdir()
+
+        self.run.return_value = subprocess.CompletedProcess(
+            [], 1, stdout="", stderr=""
+        )
+
+        with patch.object(runner, "ROOT", root):
+            with patch("builtins.print"):
+                self.assertEqual(runner.main(), 1)
+
+        directory = self.build.call_args.args[3]
+        self.assertFalse(directory.exists())
+
+    def test_guest_timeout_retains_artifacts(self):
+        root = runner.OUT
+        (root / "reports").mkdir()
+
+        self.run.side_effect = subprocess.TimeoutExpired(
+            [], 90
+        )
+
+        with patch.object(runner, "ROOT", root):
+            with patch("builtins.print"):
+                self.assertEqual(runner.main(), 1)
+
+        directory = self.build.call_args.args[3]
+        self.assertTrue(directory.is_dir())
+
+
 class KernelStagingTests(unittest.TestCase):
 
     def test_readable_boot_fallback_without_sudo(self):

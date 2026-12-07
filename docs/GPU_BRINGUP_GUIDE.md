@@ -406,8 +406,12 @@ configuration without changing the host configuration.
 Archive generation checks each subprocess before
 publishing the initramfs.
 
-Only remove old run directories when all VFIO runners and
+Failed preparations and normally completed QEMU runs
+automatically remove their private staging directories.
+Successful prepare-only runs retain their exported artifacts.
+Runs with uncertain QEMU termination retain their artifacts
+for safety. Serial logs and result reports remain available.
+
+Only remove retained directories when all VFIO runners and
 their QEMU guests have stopped, and no new runner can start
-during cleanup. A runner may still need its boot artifacts
-before QEMU becomes visible. Preserve prepare-only artifacts
-that are still needed.
+during cleanup. Preserve prepare-only artifacts still needed.

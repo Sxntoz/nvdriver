@@ -1269,116 +1269,130 @@ def main() -> int:
         prefix=f"run-{args.stock_source}-",
         dir=run_parent,
     ))
-    initramfs_path = out_dir / "initramfs.cpio.gz"
-    log_out = ROOT / f"reports/vfio-guest-{tag}.log"
-    report_out = ROOT / f"reports/vfio-guest-{tag}.json"
-
-    mount_lines = []
-    extra_args = []
-    block_index = 0
-    if args.home_mount:
-        home = os.path.abspath(args.home_mount)
-        extra_args += ["-virtfs", f"local,path={home},mount_tag=hosthome,security_model=none,readonly=on"]
-        qhome = shlex.quote(home)
-        mount_lines += [f"mkdir -p {qhome}",
-                        f"mount -t 9p -o trans=virtio,version=9p2000.L,ro,msize=1048576 hosthome {qhome}"]
-    for spec in args.extra_blk:
-        dev, _, mp = spec.partition(":")
-        # Distinct default mountpoints: two disks both at /mnt/extra would hide each other.
-        mp = mp or f"/mnt/extra{block_index}"
-        qmp = shlex.quote(mp)
-        extra_args += ["-drive", f"file={dev},format=raw,if=virtio,readonly=on,cache=writeback"]
-        # virtio-blk enumerates in attach order as vda, vdb, ...; the guest needs the driver
-        # loaded first when the host kernel builds it as a module.
-        mount_lines += [f"insmod /kmods/virtio_blk.ko 2>/dev/null || true",
-                        f"mkdir -p {qmp}",
-                        f"mount -t ext4 -o ro,noload /dev/vd{chr(ord('a') + block_index)} {qmp}"]
-        block_index += 1
-    mount_block = "\n".join(mount_lines)
-
-    build_initramfs(
-        args.cmd, args.modparams, args.driver,
-        out_dir, initramfs_path, mount_block,
-        bool(args.extra_blk), stock_source=args.stock_source,
-    )
-
-    hole64_gb = max(64, 64 * len(bdfs))
-    ram_mb = int(os.environ.get("NV_RS_VM_RAM_MB") or max(4096, 2048 * len(bdfs)))
-    qemu_cmd = build_qemu_cmd(
-        bdfs,
-        ram_mb=ram_mb,
-        hole64_gb=hole64_gb,
-        root=ROOT,
-        extra_args=extra_args,
-        vmlinuz=out_dir / "vmlinuz",
-        initramfs=initramfs_path,
-        rombar_off=args.rombar_off,
-        romfile=args.romfile,
-    )
-
-    if args.prepare_only:
-        print(json.dumps({
-            "prepared": True,
-            "initramfs": str(initramfs_path),
-            "driver": args.driver,
-            "stock_source": args.stock_source,
-        }, indent=2))
-        return 0
-
-    for bdf in bdfs:
-        ensure_vfio_bound(bdf, force_unbind=args.force_unbind)
-
-    t0 = time.monotonic()
-    timed_out = False
+    keep_artifacts = False
     try:
-        proc = subprocess.run(qemu_cmd, capture_output=True, text=True, timeout=args.timeout)
-        out = proc.stdout + proc.stderr
-        rc = proc.returncode
-    except subprocess.TimeoutExpired as e:
-        timed_out = True
-        out = (e.stdout or b"").decode(errors="replace") + (e.stderr or b"").decode(errors="replace")
-        rc = None
-    elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
+        initramfs_path = out_dir / "initramfs.cpio.gz"
+        log_out = ROOT / f"reports/vfio-guest-{tag}.log"
+        report_out = ROOT / f"reports/vfio-guest-{tag}.json"
 
-    log_out.write_text(out)
-    run_rc = None
-    suite_json = None
-    for line in out.splitlines():
-        s = line.strip()
-        if "NV_RS_VFIO_RUN_END rc=" in s:
-            tail = s.split("NV_RS_VFIO_RUN_END rc=", 1)[1].split()[0]
-            try:
-                run_rc = int(tail)
-            except ValueError:
-                pass
-        elif s.startswith("{") and s.endswith("}") and '"passed":' in s:
-            try:
-                suite_json = json.loads(s)
-            except json.JSONDecodeError:
-                pass
+        mount_lines = []
+        extra_args = []
+        block_index = 0
+        if args.home_mount:
+            home = os.path.abspath(args.home_mount)
+            extra_args += ["-virtfs", f"local,path={home},mount_tag=hosthome,security_model=none,readonly=on"]
+            qhome = shlex.quote(home)
+            mount_lines += [f"mkdir -p {qhome}",
+                            f"mount -t 9p -o trans=virtio,version=9p2000.L,ro,msize=1048576 hosthome {qhome}"]
+        for spec in args.extra_blk:
+            dev, _, mp = spec.partition(":")
+            # Distinct default mountpoints: two disks both at /mnt/extra would hide each other.
+            mp = mp or f"/mnt/extra{block_index}"
+            qmp = shlex.quote(mp)
+            extra_args += ["-drive", f"file={dev},format=raw,if=virtio,readonly=on,cache=writeback"]
+            # virtio-blk enumerates in attach order as vda, vdb, ...; the guest needs the driver
+            # loaded first when the host kernel builds it as a module.
+            mount_lines += [f"insmod /kmods/virtio_blk.ko 2>/dev/null || true",
+                            f"mkdir -p {qmp}",
+                            f"mount -t ext4 -o ro,noload /dev/vd{chr(ord('a') + block_index)} {qmp}"]
+            block_index += 1
+        mount_block = "\n".join(mount_lines)
 
-    clean_unload = check_clean_unload(out, args.driver)
-    rmmod_ok = "NV_RS_VFIO_RMMOD_OK" in out
-    passed = (not timed_out) and (rc == 0) and (run_rc == 0) and rmmod_ok and clean_unload and (
-        suite_json is None or suite_json.get("passed") is True
-    )
-    report = {
-        "passed": passed,
-        "bdf": bdfs[0] if len(bdfs) == 1 else ",".join(bdfs),
-        "bdfs": bdfs,
-        "driver": args.driver,
-        "elapsed_ms": elapsed_ms,
-        "timed_out": timed_out,
-        "qemu_rc": rc,
-        "guest_run_rc": run_rc,
-        "rmmod_ok": rmmod_ok,
-        "clean_unload": clean_unload,
-        "suite_result": suite_json,
-        "log": str(log_out),
-    }
-    report_out.write_text(json.dumps(report, indent=2) + "\n")
-    print(json.dumps(report, indent=2))
-    return 0 if passed else 1
+        build_initramfs(
+            args.cmd, args.modparams, args.driver,
+            out_dir, initramfs_path, mount_block,
+            bool(args.extra_blk), stock_source=args.stock_source,
+        )
+
+        hole64_gb = max(64, 64 * len(bdfs))
+        ram_mb = int(os.environ.get("NV_RS_VM_RAM_MB") or max(4096, 2048 * len(bdfs)))
+        qemu_cmd = build_qemu_cmd(
+            bdfs,
+            ram_mb=ram_mb,
+            hole64_gb=hole64_gb,
+            root=ROOT,
+            extra_args=extra_args,
+            vmlinuz=out_dir / "vmlinuz",
+            initramfs=initramfs_path,
+            rombar_off=args.rombar_off,
+            romfile=args.romfile,
+        )
+
+        if args.prepare_only:
+            print(json.dumps({
+                "prepared": True,
+                "initramfs": str(initramfs_path),
+                "driver": args.driver,
+                "stock_source": args.stock_source,
+            }, indent=2))
+            keep_artifacts = True
+            return 0
+
+        for bdf in bdfs:
+            ensure_vfio_bound(bdf, force_unbind=args.force_unbind)
+
+        t0 = time.monotonic()
+        timed_out = False
+        try:
+            keep_artifacts = True
+            proc = subprocess.run(qemu_cmd, capture_output=True, text=True, timeout=args.timeout)
+            keep_artifacts = False
+            out = proc.stdout + proc.stderr
+            rc = proc.returncode
+        except subprocess.TimeoutExpired as e:
+            timed_out = True
+            out = (e.stdout or b"").decode(errors="replace") + (e.stderr or b"").decode(errors="replace")
+            rc = None
+        elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
+
+        log_out.write_text(out)
+        run_rc = None
+        suite_json = None
+        for line in out.splitlines():
+            s = line.strip()
+            if "NV_RS_VFIO_RUN_END rc=" in s:
+                tail = s.split("NV_RS_VFIO_RUN_END rc=", 1)[1].split()[0]
+                try:
+                    run_rc = int(tail)
+                except ValueError:
+                    pass
+            elif s.startswith("{") and s.endswith("}") and '"passed":' in s:
+                try:
+                    suite_json = json.loads(s)
+                except json.JSONDecodeError:
+                    pass
+
+        clean_unload = check_clean_unload(out, args.driver)
+        rmmod_ok = "NV_RS_VFIO_RMMOD_OK" in out
+        passed = (not timed_out) and (rc == 0) and (run_rc == 0) and rmmod_ok and clean_unload and (
+            suite_json is None or suite_json.get("passed") is True
+        )
+        report = {
+            "passed": passed,
+            "bdf": bdfs[0] if len(bdfs) == 1 else ",".join(bdfs),
+            "bdfs": bdfs,
+            "driver": args.driver,
+            "elapsed_ms": elapsed_ms,
+            "timed_out": timed_out,
+            "qemu_rc": rc,
+            "guest_run_rc": run_rc,
+            "rmmod_ok": rmmod_ok,
+            "clean_unload": clean_unload,
+            "suite_result": suite_json,
+            "log": str(log_out),
+        }
+        report_out.write_text(json.dumps(report, indent=2) + "\n")
+        print(json.dumps(report, indent=2))
+        return 0 if passed else 1
+    finally:
+        if not keep_artifacts:
+            try:
+                shutil.rmtree(out_dir)
+            except OSError as exc:
+                print(
+                    f"Warning: failed to clean {out_dir}: {exc}",
+                    file=sys.stderr,
+                )
 
 
 if __name__ == "__main__":
