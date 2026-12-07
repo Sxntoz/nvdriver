@@ -322,7 +322,7 @@ def bound_driver(bdf: str, sys_root: Path = Path("/sys")) -> str | None:
     return link.resolve().name
 
 
-def ensure_vfio_bound(bdf: str, *, force_unbind: bool = False) -> None:
+def ensure_vfio_bound(bdf: str, *, force_unbind: bool = False) -> List[str]:
     iommu_dir = Path(f"/sys/bus/pci/devices/{bdf}/iommu_group/devices")
     if not iommu_dir.exists():
         raise RuntimeError(f"{bdf} has no IOMMU group (is intel_iommu=on / amd_iommu=on active?)")
@@ -355,6 +355,8 @@ def ensure_vfio_bound(bdf: str, *, force_unbind: bool = False) -> None:
             # want it. Only re-raise if it really did not end up on vfio-pci.
             if bound_driver(dev) != "vfio-pci":
                 raise
+
+    return members
 
 
 def stage_busybox(fs: Path, src: Path | None = None) -> None:
@@ -1328,18 +1330,79 @@ def main() -> int:
             keep_artifacts = True
             return 0
 
-        for bdf in bdfs:
+        completed_groups = []
+
+        def check_handoff_taint(pending_bdfs):
+            nonlocal keep_artifacts
+
             taint = int(
                 Path("/proc/sys/kernel/tainted").read_text().strip()
             )
-            if taint & 128:
+            if not taint & 128:
+                return False
+
+            print(
+                f"ABORT: host kernel has oops taint bit set ({taint})",
+                file=sys.stderr,
+            )
+
+            if completed_groups:
+                keep_artifacts = True
+
+                evidence = {
+                    "reason": "host_oops_taint",
+                    "taint": taint,
+                    "completed_groups": completed_groups,
+                    "pending_bdfs": pending_bdfs,
+                    "qemu_started": False,
+                    "automatic_restore_attempted": False,
+                }
+
+                evidence_path = out_dir / "handoff-aborted.json"
+
                 print(
-                    f"ABORT: host kernel has oops taint bit set "
-                    f"({taint}) before binding {bdf}"
+                    json.dumps(evidence, indent=2),
+                    file=sys.stderr,
                 )
+
+                try:
+                    evidence_path.write_text(
+                        json.dumps(evidence, indent=2) + "\n"
+                    )
+                    print(
+                        f"Partial handoff evidence: {evidence_path}",
+                        file=sys.stderr,
+                    )
+                except OSError as exc:
+                    print(
+                        f"Warning: cannot save handoff evidence: {exc}",
+                        file=sys.stderr,
+                    )
+
+                print(
+                    "Previously handled IOMMU groups may remain "
+                    "bound to vfio-pci. Do not perform further PCI "
+                    "writes on the tainted host. Inspect ownership "
+                    "and follow the GPU bring-up recovery guidance.",
+                    file=sys.stderr,
+                )
+
+            return True
+
+        for index, bdf in enumerate(bdfs):
+            if check_handoff_taint(bdfs[index:]):
                 return 1
 
-            ensure_vfio_bound(bdf, force_unbind=args.force_unbind)
+            members = ensure_vfio_bound(
+                bdf, force_unbind=args.force_unbind
+            )
+            completed_groups.append({
+                "requested_bdf": bdf,
+                "members": members,
+            })
+
+        if check_handoff_taint([]):
+            return 1
 
         t0 = time.monotonic()
         timed_out = False

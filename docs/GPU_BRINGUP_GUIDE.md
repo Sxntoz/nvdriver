@@ -417,3 +417,21 @@ may leave an older report for the same BDF and driver in place.
 Only remove retained directories when all VFIO runners and
 their QEMU guests have stopped, and no new runner can start
 during cleanup. Preserve prepare-only artifacts still needed.
+
+The runner rechecks host oops taint before each requested
+IOMMU group handoff and again before starting QEMU.
+
+If oops taint appears after an earlier group was handled,
+the runner refuses further binding and does not start QEMU.
+It preserves the run directory and records completed group
+members and pending devices in handoff-aborted.json.
+
+Previously handled devices may remain bound to vfio-pci.
+The evidence records completed handoffs, not verified current
+driver ownership or previous driver overrides.
+
+Do not attempt automatic driver restoration or further PCI
+writes on a tainted host. Inspect device ownership using
+read-only diagnostics and follow the project's hardware
+recovery guidance. An operator-controlled recovery or reboot
+may be required.

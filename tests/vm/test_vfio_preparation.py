@@ -1,3 +1,4 @@
+import json
 import importlib.util
 import subprocess
 import sys
@@ -245,8 +246,14 @@ class VfioPreparationTests(unittest.TestCase):
         directory = self.build.call_args.args[3]
         self.assertFalse(directory.exists())
 
+
     def test_oops_taint_stops_subsequent_binding(self):
         sys.argv.extend(["--bdf", "0000:02:00.0"])
+
+        self.bind.return_value = [
+            "0000:01:00.0",
+            "0000:01:00.1",
+        ]
 
         with patch.object(
             Path, "read_text", side_effect=["0", "0", "128"]
@@ -259,6 +266,48 @@ class VfioPreparationTests(unittest.TestCase):
         )
         self.run.assert_not_called()
 
+        directory = self.build.call_args.args[3]
+        self.assertTrue(directory.is_dir())
+
+        with (directory / "handoff-aborted.json").open() as fp:
+            evidence = json.load(fp)
+
+        self.assertEqual(
+            evidence["completed_groups"],
+            [{
+                "requested_bdf": "0000:01:00.0",
+                "members": [
+                    "0000:01:00.0",
+                    "0000:01:00.1",
+                ],
+            }],
+        )
+        self.assertEqual(
+            evidence["pending_bdfs"], ["0000:02:00.0"]
+        )
+        self.assertFalse(evidence["qemu_started"])
+        self.assertFalse(
+            evidence["automatic_restore_attempted"]
+        )
+
+    def test_oops_after_last_binding_prevents_qemu(self):
+        self.bind.return_value = ["0000:01:00.0"]
+
+        with patch.object(
+            Path, "read_text", side_effect=["0", "0", "128"]
+        ):
+            with patch("builtins.print"):
+                self.assertEqual(runner.main(), 1)
+
+        self.bind.assert_called_once()
+        self.run.assert_not_called()
+
+        directory = self.build.call_args.args[3]
+        with (directory / "handoff-aborted.json").open() as fp:
+            evidence = json.load(fp)
+
+        self.assertEqual(evidence["pending_bdfs"], [])
+        self.assertFalse(evidence["qemu_started"])
 
 
 class KernelStagingTests(unittest.TestCase):
