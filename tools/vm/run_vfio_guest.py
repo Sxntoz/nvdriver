@@ -997,8 +997,6 @@ def main() -> int:
         block_index += 1
     mount_block = "\n".join(mount_lines)
 
-    for bdf in bdfs:
-        ensure_vfio_bound(bdf, force_unbind=args.force_unbind)
     build_initramfs(args.cmd, args.modparams, args.driver, out_dir, initramfs_path, mount_block, bool(args.extra_blk))
 
     hole64_gb = max(64, 64 * len(bdfs))
@@ -1014,6 +1012,9 @@ def main() -> int:
         rombar_off=args.rombar_off,
         romfile=args.romfile,
     )
+
+    for bdf in bdfs:
+        ensure_vfio_bound(bdf, force_unbind=args.force_unbind)
 
     t0 = time.monotonic()
     timed_out = False
