@@ -395,3 +395,14 @@ instead of reusing a potentially stale shared image.
 Successful preparation does not establish hardware compatibility
 or driver parity. Complete the required validation and hardware
 safety checks before running physical GPU experiments.
+
+Each preparation uses a unique run directory under
+target/vm-vfio to prevent concurrent invocations from
+overwriting each other's boot artifacts.
+
+Installed module discovery uses an isolated modprobe
+configuration without changing the host configuration.
+
+Archive generation checks each subprocess before
+publishing the initramfs. Old run directories may be
+removed manually when no active guest uses them.

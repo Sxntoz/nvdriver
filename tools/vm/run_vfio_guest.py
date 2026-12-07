@@ -495,19 +495,23 @@ def resolve_stock_module_chain(
     """Resolve installed NVIDIA modules in dependency order."""
     kbase = modules_root / kver
 
-    result = subprocess.run(
-        [
-            "modprobe",
-            "--show-depends",
-            "--set-version", kver,
-            "nvidia_uvm",
-        ],
-        capture_output=True,
-        text=True,
-        check=True,
-        timeout=30,
-        env={**os.environ, "LC_ALL": "C"},
-    )
+    with tempfile.TemporaryDirectory(
+        prefix="nvdriver-modprobe-"
+    ) as config_dir:
+        result = subprocess.run(
+            [
+                "modprobe",
+                "--config", config_dir,
+                "--show-depends",
+                "--set-version", kver,
+                "nvidia_uvm",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=30,
+            env={**os.environ, "LC_ALL": "C"},
+        )
 
     modules = []
     seen = set()
@@ -665,6 +669,63 @@ def stage_guest_kernel(
         tmp_path.replace(destination)
     finally:
         tmp_path.unlink(missing_ok=True)
+
+
+
+def build_guest_archive(
+    fs: Path,
+    destination: Path,
+) -> None:
+    """Build and atomically publish a checked initramfs."""
+    with tempfile.TemporaryFile(
+        dir=destination.parent
+    ) as names, tempfile.TemporaryFile(
+        dir=destination.parent
+    ) as raw:
+        subprocess.run(
+            ["find", ".", "-print0"],
+            cwd=fs,
+            stdout=names,
+            check=True,
+            timeout=60,
+        )
+
+        names.seek(0)
+
+        subprocess.run(
+            ["cpio", "--null", "-o", "-H", "newc"],
+            cwd=fs,
+            stdin=names,
+            stdout=raw,
+            check=True,
+            timeout=60,
+        )
+
+        raw.seek(0)
+
+        tmp = tempfile.NamedTemporaryFile(
+            dir=destination.parent,
+            prefix=".initramfs-",
+            delete=False,
+        )
+        tmp_path = Path(tmp.name)
+
+        try:
+            with tmp as archive:
+                subprocess.run(
+                    ["gzip", "-n", "-1"],
+                    stdin=raw,
+                    stdout=archive,
+                    check=True,
+                    timeout=60,
+                )
+
+            if tmp_path.stat().st_size == 0:
+                raise RuntimeError("Empty initramfs archive")
+
+            tmp_path.replace(destination)
+        finally:
+            tmp_path.unlink(missing_ok=True)
 
 
 def build_initramfs(guest_cmd: str, extra_modparams: str, driver: str, out_dir: Path, initramfs_path: Path, mount_block: str = "", stage_virtio: bool = False, *, stock_source: str = "legacy") -> None:
@@ -885,7 +946,7 @@ poweroff -f
     init_path = fs / "init"
     init_path.write_text(init_script)
     init_path.chmod(0o755)
-    sh(f"(cd {fs} && find . -print0 | cpio --null -o -H newc 2>/dev/null | gzip -n -1 > {initramfs_path})")
+    build_guest_archive(fs, initramfs_path)
 
 
 DEFAULT_PHYS_BITS_LIMIT = 39
@@ -1181,14 +1242,27 @@ def main() -> int:
         return run_self_check()
     bdfs = args.bdf if args.bdf else ["0000:b3:00.0"]
 
+    for bdf in bdfs:
+        if not re.fullmatch(
+            r"[0-9a-f]{4}:[0-9a-f]{2}:[01][0-9a-f]\.[0-7]",
+            bdf.lower(),
+        ):
+            ap.error(f"Invalid PCI BDF: {bdf}")
+
+    bdfs = [bdf.lower() for bdf in bdfs]
+
     taint = int(Path("/proc/sys/kernel/tainted").read_text().strip())
     if taint & 128:
         print(f"ABORT: host kernel has oops taint bit set ({taint})")
         return 1
 
     tag = "-".join(b.replace(":", "_").replace(".", "_") for b in bdfs) + f"-{args.driver}"
-    out_dir = OUT / tag
-    out_dir.mkdir(parents=True, exist_ok=True)
+    run_parent = OUT / tag
+    run_parent.mkdir(parents=True, exist_ok=True)
+    out_dir = Path(tempfile.mkdtemp(
+        prefix=f"run-{args.stock_source}-",
+        dir=run_parent,
+    ))
     initramfs_path = out_dir / "initramfs.cpio.gz"
     log_out = ROOT / f"reports/vfio-guest-{tag}.log"
     report_out = ROOT / f"reports/vfio-guest-{tag}.json"

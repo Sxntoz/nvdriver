@@ -18,33 +18,38 @@ spec.loader.exec_module(runner)
 
 
 class VfioPreparationTests(unittest.TestCase):
+    def start_patch(self, patcher):
+        value = patcher.start()
+        self.addCleanup(patcher.stop)
+        return value
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
 
-        self.enterContext(
+        self.start_patch(
             patch.object(runner, "OUT", Path(tmp.name))
         )
-        self.enterContext(
+        self.start_patch(
             patch.object(Path, "read_text", return_value="0")
         )
-        self.enterContext(
+        self.start_patch(
             patch.object(sys, "argv", [
                 "run_vfio_guest.py",
                 "--bdf", "0000:01:00.0",
             ])
         )
 
-        self.build = self.enterContext(
+        self.build = self.start_patch(
             patch.object(runner, "build_initramfs")
         )
-        self.qemu = self.enterContext(
+        self.qemu = self.start_patch(
             patch.object(runner, "build_qemu_cmd")
         )
-        self.bind = self.enterContext(
+        self.bind = self.start_patch(
             patch.object(runner, "ensure_vfio_bound")
         )
-        self.run = self.enterContext(
+        self.run = self.start_patch(
             patch.object(runner.subprocess, "run")
         )
 
@@ -95,6 +100,42 @@ class VfioPreparationTests(unittest.TestCase):
 
         self.build.assert_called_once()
         self.qemu.assert_called_once()
+        self.bind.assert_not_called()
+        self.run.assert_not_called()
+
+
+
+    def test_invalid_bdf_rejected_before_preparation(self):
+        for bdf in ("invalid", "0000:01:20.0", "../test"):
+            with self.subTest(bdf=bdf):
+                sys.argv[:] = [
+                    "run_vfio_guest.py",
+                    "--bdf", bdf,
+                    "--prepare-only",
+                ]
+
+                with self.assertRaises(SystemExit) as exc:
+                    runner.main()
+
+                self.assertEqual(exc.exception.code, 2)
+
+        self.build.assert_not_called()
+        self.qemu.assert_not_called()
+        self.bind.assert_not_called()
+        self.run.assert_not_called()
+
+    def test_preparations_have_unique_artifacts(self):
+        sys.argv.append("--prepare-only")
+
+        with patch("builtins.print"):
+            self.assertEqual(runner.main(), 0)
+            self.assertEqual(runner.main(), 0)
+
+        first, second = self.build.call_args_list
+
+        self.assertNotEqual(first.args[3], second.args[3])
+        self.assertNotEqual(first.args[4], second.args[4])
+
         self.bind.assert_not_called()
         self.run.assert_not_called()
 
@@ -278,6 +319,84 @@ insmod() {{
         result = self.simulate_failure("nvidia-uvm.ko")
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn("DRIVER_LOADED", result.stdout)
+
+
+
+
+class GuestArchiveTests(unittest.TestCase):
+    def test_archive_producer_failures(self):
+        for failing in ("find", "cpio", "gzip"):
+            with self.subTest(failing=failing):
+                with tempfile.TemporaryDirectory() as td:
+                    root = Path(td)
+                    fs = root / "root"
+                    fs.mkdir()
+
+                    destination = root / "initramfs.cpio.gz"
+                    destination.write_bytes(b"previous archive")
+
+                    def fake_run(args, **kwargs):
+                        if args[0] == failing:
+                            raise subprocess.CalledProcessError(
+                                1, args
+                            )
+
+                        kwargs["stdout"].write(b"test data")
+
+                        return subprocess.CompletedProcess(args, 0)
+
+                    with patch.object(
+                        runner.subprocess,
+                        "run",
+                        side_effect=fake_run,
+                    ):
+                        with self.assertRaises(
+                            subprocess.CalledProcessError
+                        ):
+                            runner.build_guest_archive(
+                                fs, destination
+                            )
+
+                    self.assertEqual(
+                        destination.read_bytes(),
+                        b"previous archive",
+                    )
+
+                    self.assertEqual(
+                        list(root.glob(".initramfs-*")), []
+                    )
+
+    def test_archive_success(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fs = root / "root"
+            fs.mkdir()
+            destination = root / "initramfs.cpio.gz"
+
+            def fake_run(args, **kwargs):
+                kwargs["stdout"].write(
+                    args[0].encode()
+                )
+                return subprocess.CompletedProcess(args, 0)
+
+            with patch.object(
+                runner.subprocess,
+                "run",
+                side_effect=fake_run,
+            ) as run:
+                runner.build_guest_archive(
+                    fs, destination
+                )
+
+            self.assertEqual(
+                destination.read_bytes(), b"gzip"
+            )
+
+            self.assertEqual(
+                [call.args[0][0] for call in run.call_args_list],
+                ["find", "cpio", "gzip"],
+            )
+
 
 
 
