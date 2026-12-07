@@ -656,12 +656,18 @@ def stage_guest_kernel(
             except (FileNotFoundError, PermissionError):
                 out.seek(0)
                 out.truncate()
-                subprocess.run(
-                    ["sudo", "-n", "cat", str(legacy)],
-                    stdout=out,
-                    check=True,
-                    timeout=60,
-                )
+                try:
+                    with legacy.open("rb") as src:
+                        shutil.copyfileobj(src, out)
+                except PermissionError:
+                    out.seek(0)
+                    out.truncate()
+                    subprocess.run(
+                        ["sudo", "-n", "cat", str(legacy)],
+                        stdout=out,
+                        check=True,
+                        timeout=60,
+                    )
 
             if out.tell() == 0:
                 raise RuntimeError("Empty guest kernel image")

@@ -404,5 +404,10 @@ Installed module discovery uses an isolated modprobe
 configuration without changing the host configuration.
 
 Archive generation checks each subprocess before
-publishing the initramfs. Old run directories may be
-removed manually when no active guest uses them.
+publishing the initramfs.
+
+Only remove old run directories when all VFIO runners and
+their QEMU guests have stopped, and no new runner can start
+during cleanup. A runner may still need its boot artifacts
+before QEMU becomes visible. Preserve prepare-only artifacts
+that are still needed.

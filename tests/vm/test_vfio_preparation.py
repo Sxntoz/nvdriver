@@ -141,6 +141,90 @@ class VfioPreparationTests(unittest.TestCase):
 
 
 class KernelStagingTests(unittest.TestCase):
+
+    def test_readable_boot_fallback_without_sudo(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            boot = root / "boot"
+            boot.mkdir()
+            (boot / "vmlinuz-test-kernel").write_bytes(b"boot kernel")
+            destination = root / "guest" / "vmlinuz"
+
+            with patch.object(runner.subprocess, "run") as run:
+                runner.stage_guest_kernel(
+                    "test-kernel",
+                    destination,
+                    modules_root=root / "modules",
+                    boot_root=boot,
+                )
+
+            run.assert_not_called()
+            self.assertEqual(
+                destination.read_bytes(), b"boot kernel"
+            )
+
+    def test_permission_denied_boot_fallback_uses_sudo(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            boot = root / "boot"
+            legacy = boot / "vmlinuz-test-kernel"
+            destination = root / "guest" / "vmlinuz"
+
+            original_open = Path.open
+
+            def fake_open(path, *args, **kwargs):
+                if path == legacy:
+                    raise PermissionError(path)
+                return original_open(path, *args, **kwargs)
+
+            def fake_run(args, **kwargs):
+                kwargs["stdout"].write(b"privileged kernel")
+                return subprocess.CompletedProcess(args, 0)
+
+            with patch.object(Path, "open", fake_open):
+                with patch.object(
+                    runner.subprocess, "run",
+                    side_effect=fake_run,
+                ) as run:
+                    runner.stage_guest_kernel(
+                        "test-kernel",
+                        destination,
+                        modules_root=root / "modules",
+                        boot_root=boot,
+                    )
+
+            run.assert_called_once()
+            self.assertEqual(
+                run.call_args.args[0],
+                ["sudo", "-n", "cat", str(legacy)],
+            )
+            self.assertEqual(
+                destination.read_bytes(), b"privileged kernel"
+            )
+
+    def test_missing_kernel_preserves_previous_image(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            destination = root / "vmlinuz"
+            destination.write_bytes(b"previous kernel")
+
+            with patch.object(runner.subprocess, "run") as run:
+                with self.assertRaises(FileNotFoundError):
+                    runner.stage_guest_kernel(
+                        "test-kernel",
+                        destination,
+                        modules_root=root / "modules",
+                        boot_root=root / "boot",
+                    )
+
+            run.assert_not_called()
+            self.assertEqual(
+                destination.read_bytes(), b"previous kernel"
+            )
+            self.assertEqual(
+                list(root.glob(".vmlinuz-*")), []
+            )
+
     def test_replaces_stale_kernel_image(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
